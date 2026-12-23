@@ -1,0 +1,15 @@
+{
+  "PRODUCT": "Acme",
+  "HUMAN": "Sam",
+  "ACCOUNT": "acme-factory",
+  "REPO": "acme/app",
+  "REPO_DIR": "/home/user/app",
+  "BOARD": "acme/board",
+  "BOARD_DIR": "/home/user/board",
+  "GATES": "npm run check",
+  "STACK_UP": "`docker compose up --build`, then the app is on http://localhost:3000",
+  "WALK": "Then run the end-to-end tests with `npm run e2e` and read what failed. Walk by hand only what they do not cover.",
+  "ERRORS": "your error tracker",
+  "MERGE_SCRIPT": "tools/factory/merge.py",
+  "MERGER_FILES": "CHANGELOG.md"
+}
