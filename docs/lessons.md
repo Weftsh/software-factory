@@ -22,10 +22,45 @@ says under `## Where` which modules it touches, and the coordinator starts it on
 **Stuck work goes before new work.** One old pull request holds its place in the code and everything that waits for it. After
 three hours or two BLOCKs the fixer is told to change its approach. After four rounds the work goes back to the planner.
 
+**What a long chain waits for goes first.** When five issues must be built one after another, more agents do not make that
+shorter. Only starting its first one early does. It also keeps its place in the code while it waits, or small changes pass
+it forever.
+
+**A place that is kept can lock everything.** Two waiting issues once kept places the other needed, and nothing started.
+Another time nine issues stood in line for one test file that each only added a line to. Only the ones that must not be passed keep a
+place now, and files that everybody adds to belong to nobody.
+
+**More starts are not more merges.** We went from 10 starts an hour to 15, and pull requests that were nearly done waited for
+a machine behind new work. We went back to 10, and now
+only urgent work starts while finished work waits for its agent.
+
 **Settle conflicts before you test.** Testing and reviewing a commit that conflicts with main means doing both twice.
 
 **Nobody writes the changelog but the release.** Every pull request added its line at the same spot, so each merge made a
 conflict in all the others. Now the line is in a commit message, and the release collects them.
+
+**Test what you changed, and let CI test the rest.** Builders ran the whole suite before each push, and then CI ran it again.
+
+**Let the machines start warm.** Every agent gets an empty machine. A build of main saved in the environment turned the
+first compile from many minutes into a short one.
+
+## Red CI
+
+**Most repair time was not about the pull request.** On one day about four fifths of the fixers' time went to a red main and
+to tests that fail now and then. A test that sometimes fails costs more than the fault it looks for. So the reviewer runs new
+tests many times under load, and says no to one that is not reliable.
+
+**One cause, one issue.** When main breaks, every open pull request turns red, and ten fixers look for the same fault. Now
+the cause gets one urgent issue. The others write `Waits for #N` and stop, and the coordinator wakes them when it is closed.
+
+**A rule that two scripts need lives once.** One script knew that a pull request was waiting and the other did not, so a
+fixer was started again and again to find out that it had nothing to do.
+
+**Cancelled is not failed.** When GitHub has no Mac free, it ends the job as cancelled. We sent healthy pull requests to the
+fixer for that.
+
+**Two changes that are right alone can be wrong together.** Each has green CI, and main breaks once both are
+in. The merger can now try the pull request joined with main as it is at that moment.
 
 ## Trust
 
@@ -36,7 +71,8 @@ script compares.
 took the label off. Before its last step every agent now asks whether its commit is still the newest.
 
 **A start can get lost.** A trigger may never arrive, and then everything waits politely forever. Nearly every
-agent that a label starts puts an "eyes" reaction on its item first. No reaction after 15 minutes, and the coordinator starts it again.
+agent that a label starts puts an "eyes" reaction on its item first. If there is none, the coordinator starts it again: after 20
+minutes where a second one ends at once by itself, and after 45 for the others, which may still wait for a machine.
 
 **Two agents take the same thing.** GitHub answers `201` to the one that adds a reaction first and `200` to everyone after
 it, so the reaction is also the lock. See [`claim.py`](../scripts/claim.py).
@@ -53,6 +89,12 @@ the agent is there for conflicts and red CI. The same went for the coordinator, 
 
 **Ask for a scripted walk through the product.** QA spent most of its time finding out how to start things and click
 through what had not changed. A script does that, and QA looks at what is new.
+
+**Know when it stops.** Our plan's weekly limit ran out, every run ended within seconds, and nobody noticed for more than a day.
+A factory that stands still sends no errors. Watch for the merges that do not come.
+
+**Fold only what is one edit.** Two issues for the same few lines cost two builds, two tests and two reviews. But folding
+because the topic is the same makes big pull requests again, so the issue checker does it only for the same function.
 
 ## People
 

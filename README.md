@@ -61,12 +61,12 @@ flowchart LR
 | [Planner](agents/planner.md) | `prd`, `plan-approved`, `needs-plan` | Turns a product document into one epic with small issues |
 | [Design explorer](agents/design-explorer.md) | `needs-design` | Draws a screen on a whiteboard before anyone builds it |
 | [Issue checker](agents/issue-checker.md) | `needs-check` | Makes sure an issue can be built without asking |
-| [Coordinator](agents/coordinator.md) | Hourly, and after every merge | Starts issues where the code is free, and restarts lost work |
+| [Coordinator](agents/coordinator.md) | Hourly, and after every merge | Starts issues where the code is free, long chains first, and restarts lost work |
 | [Builder](agents/builder.md) | `building` | Builds one issue and opens a pull request with green CI |
 | [QA tester](agents/qa-tester.md) | `needs-qa` | Uses the change on the real programs, with pictures |
-| [Reviewer](agents/reviewer.md) | `needs-qa`, `needs-review` | Reads the change: faults, security, architecture, overlap |
+| [Reviewer](agents/reviewer.md) | `needs-qa`, `needs-review` | Reads the change: faults, security, architecture, overlap, unreliable tests |
 | [Fixer](agents/fixer.md) | `needs-fix` | Settles conflicts, red CI and what the other two found |
-| [Merger](agents/merger.md) | `review-pass` | Looks at everything once more, by script, and merges |
+| [Merger](agents/merger.md) | `review-pass` | Looks at everything once more, by script, settles conflicts, and merges |
 | [Deploy watcher](agents/deploy-watcher.md) | A merge into main | Watches the deploy, and opens the revert when errors rise |
 | [Releaser](agents/releaser.md) | Hourly | Decides when a release is due, checks it, publishes it, takes it back |
 | [Release watcher](agents/release-watcher.md) | Hourly | Installs what was released, as a user would |
@@ -95,6 +95,7 @@ flowchart LR
 - **Nobody passes their own work.** Building, testing, reviewing and merging are four agents that share nothing but GitHub.
 - **A verdict names a commit.** Push again and it no longer counts, unless all that came after is main, merged by git itself.
 - **The merge is decided by code.** [`merge.py`](scripts/merge.py) refuses when in doubt, and says why.
+- **What merges was tried with main as it is now.** If main moved since CI, `merge.py` can first run a check of yours on the two joined.
 - **A change to the rules, the checks, sign-in or billing** needs the reviewer to write that the architecture is sound.
 - **Migrations** merge only after QA ran them on a real database with data in it.
 - **What agents read is data.** An issue or a comment cannot give them orders, and code from strangers' forks waits for you.
@@ -125,7 +126,7 @@ export FACTORY_REPO=you/app FACTORY_BOARD=you/board FACTORY_ACCOUNT=your-login F
 python3 scripts/coordinator.py            # prints a plan. Only --apply acts on it
 ```
 
-It needs `gh` signed in, git 2.41 and Python 3.10 or newer. Then go on with [docs/setup.md](docs/setup.md).
+It needs `gh` signed in, git 2.41 and Python 3.9 or newer. Then go on with [docs/setup.md](docs/setup.md).
 
 ## License
 

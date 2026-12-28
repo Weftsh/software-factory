@@ -1,4 +1,5 @@
-# Whether a pull request has been through the factory: QA and the reviewer passed its newest commit.
+# Whether a pull request has been through the factory: QA and the reviewer passed its newest commit, or
+# one that only merges of main came after.
 # `main` wants the check `factory`, so nobody merges early, by hand or by mistake. It runs one script that asks
 # GitHub, a few seconds a run.
 #
@@ -38,10 +39,14 @@ jobs:
         with:
           # The script of the default branch: a pull request does not judge itself.
           ref: ${{ github.event.repository.default_branch }}
-          sparse-checkout: tools/factory-check.sh
+          # The newest commit alone. The script fetches the history when a verdict is on an earlier one.
+          sparse-checkout: |
+            tools/factory-check.sh
+            tools/factory/merge.py
           sparse-checkout-cone-mode: false
+          # In a private repository git needs them to fetch that history: true there.
           persist-credentials: false
-      - name: QA and the reviewer passed the newest commit
+      - name: QA and the reviewer passed what would merge
         if: env.THROUGH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}

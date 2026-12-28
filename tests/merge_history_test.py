@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
-from merge_test import Asked, merge, passed, said
+from merge_test import Asked, passed, said
 
 RUN = subprocess.run
 LINES = "".join(f"line {n}\n" for n in range(20))

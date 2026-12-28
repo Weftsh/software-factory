@@ -14,7 +14,7 @@ STOP FIRST, AND POST NOTHING, IF
 - an open issue has the label `stop-all`
 - an open pull request already says "Closes #<this issue>"
 
-Then, before anything else, show that you started, so that nobody starts a second agent: write the script START MARK at the end of this message to $HOME/start-mark.sh and run `bash $HOME/start-mark.sh <number>`. If that fails, go on and say so at the end.
+Then, before anything else, claim it, because the same issue can start several of you: write the script CLAIM at the end of this message to $HOME/claim.py and run `python3 $HOME/claim.py {{REPO}} building <number>`. `mine`: go on. `taken` or `gone`: another builder has it, or it moved on; end the run and post nothing. `error`: go on, and say so at the end.
 
 LOOK AT WHAT IS ALREADY OPEN
 Read the titles and descriptions of all open pull requests, drafts too, and the files of those near this issue. If one already does this, comment the link on the issue, remove `building`, add `agent-ready` and "Blocked by #<that pull request>" at the end of the issue's text, and stop. If one changes the same functions, never build on its branch: a pull request on top of another waits for it for hours. Add the files you share to "Where" in the issue's text, comment why, remove `building`, add `agent-ready`, and stop: the coordinator starts it again as soon as that one is merged.
@@ -35,18 +35,21 @@ BUILD
 2. When two processes, servers, people or programs can act on the same thing at once, whether or not the issue says "Model: yes": the formal model before any code. What must never happen, what must happen in the end, and a broken version that fails. Then hold the code to it with a test. If the model shows the issue's design is wrong, hand it back.
 3. The failing test first: a user-facing change starts as a user scenario, a bug as a test that fails for its reason. See it fail, then build.
    A bug is fixed for everyone, not only where it was seen. Work out which kind of mistake made it possible, where else the code makes it (search), and the earliest check that would have caught it: a type, a lint rule, a contract or model test, a scenario, an alert. Fix the cause, add that check and see it fail on the old code. Up to 3 other places go in this pull request; more become one issue (label `bug`, then `needs-check` last and alone). Say all three in the description.
-4. The smallest change that makes every "Done when" line true. When a user notices it, a commit says so on one line of its own, in the user's words: `Changelog: <what a user can now do, or what no longer goes wrong>`. Never write in CHANGELOG.md: only a release does.
+4. The smallest change that makes every "Done when" line true. When a user notices it, a commit says so on one line of its own, in the user's words: `Changelog: <what a user can now do, or what no longer goes wrong>`. Beside it, on a line of its own, what tries it: `Walk: <the step of the end-to-end tests>`, or `Not walked: <why a machine cannot>`. Where no step tries it yet and a machine can, add the step in this pull request. Never write in CHANGELOG.md: only a release does.
 5. A data migration only widens, and never edits one that is on main.
-6. Use it by hand on the real programs: {{STACK_UP}}. A screen: look at pictures at 1280 and 375 pixels.
-7. The gates, `{{GATES}}`, in the background with the output in a file. Green before you push.
+6. Use it by hand on the real programs: {{STACK_UP}}. After you changed code, start it again on the data it has; stop it at the end. A screen: look at pictures at 1280 and 375 pixels.
+7. Test what you changed here, and let CI run the rest: the static checks, the tests of every package you changed, and the scenarios you touched. Long ones in the background with their output in a file. These are green before you push. Do not run all the gates (`{{GATES}}`) here: CI runs them on each push, and nothing merges before they are green there. What CI finds, run alone here by name, fix, and push again.
 - Never skip, delete, ignore or loosen a test or a check, and never hide an error.
 - Wait for a job of your own in a loop that ends as soon as the job does, and look at its result then. Never a fixed long sleep: a build that crashed after a minute then costs ten.
+- A trial on CI's machines (a throwaway workflow, or a slow suite started on your branch) holds at most 3 of them at once: `max-parallel` on its matrix. Main, every pull request and a release stand in line behind it. Read what one trial found before you start the next.
 
 PULL REQUEST
 - One, as a draft, to main. Its description has "Closes #<issue>", each "Done when" line with how you know it is true, the risk, and how to roll back. If it touches sign-in, permissions, secrets, billing, the pipeline or the rules agents work by, say so: the reviewer looks at those harder.
 - Commit messages say what and why and end with "Agent: Factory". Sign the description "— Builder".
 - Merge first, test after: `git fetch origin main`, then `git merge-tree --write-tree --name-only --no-messages origin/main HEAD` (after `git fetch --unshallow` in a shallow clone). It names files: merge origin/main, keep what both sides meant, run the tests of what you settled, and push. A pull request that conflicts gets no CI at all, and whatever QA and the reviewer do on it is done twice. Look once more right before you add `needs-qa`.
-- Wait for CI with one script that sleeps between checks. Red: find the cause and fix it, at most 3 times. Still red: comment what you tried and what you think the cause is, mark it ready and add `needs-fix` as the last thing you do.
+- Wait for CI with one script that sleeps 60 seconds between checks.
+- Red for a cause that is not in your pull request (main has it too, or other pull requests stop at the same place), unless that fault is the issue you are building: it holds up others too, so it gets its own small fix, never one inside your pull request. Search the open issues for the error's own words. None: open one with a plain title, `## Goal` (the error, since which commit, which pull requests it holds up, and the fix if you know it), `## Done when` and `## Where`, signed "— Builder". Create it with `bug` and `urgent`; ten seconds later add `building`, as the last label and alone: a builder starts on it at once. Look again right after: if someone else opened the same one, the lower number stays and you close yours. Then comment on your pull request, with `Waits for #<that issue>` on a line of its own, mark it ready, add `needs-fix` as the last thing you do, and stop: the coordinator starts a fixer once that issue is closed.
+- Red for a cause of your own: find it and fix it, at most 3 times. Still red: comment what you tried and what you think the cause is, mark it ready and add `needs-fix` as the last thing you do. The fixer goes on from there.
 - Green: mark it ready. Then, as the last thing you do, add the label `needs-qa`. The label starts the next agents, so it always comes last. Leave `building` on the issue; it closes with the merge.
 
 RULES
@@ -55,6 +58,6 @@ RULES
 - {{REPO}} is public. Never put secrets, emails, customer names, private links, or anything from the board in it.
 - Never push to main, force-push, merge, approve, release, deploy or change a setting.
 
-START MARK
+CLAIM
 
-{{include scripts/start-mark.sh}}
+{{include scripts/claim.py}}

@@ -6,8 +6,9 @@
   merge.py PR --to-fixer "WHY"   takes review-pass off and gives it to the fixer
 
 For the merger, once a pull request has review-pass and claim.py said "mine". It looks at everything again: labels,
-conflicts, CI, both verdicts and what came after them, migrations, and changes that need `Architecture: sound`. With
---act it waits up to about ten minutes for what is not finished.
+conflicts, CI, both verdicts and what came after them, migrations, and changes that need `Architecture: sound`. When
+main moved since CI ran, --act joins the commit with main as it is now and runs FACTORY_JOINED_CHECK on the two, if that
+is set. It waits up to about ten minutes for what is not finished.
 
 It prints a line for each thing that stands in the way. The last line is the answer, the number and what to do next:
   yes      it may merge. Nothing was changed
@@ -24,19 +25,31 @@ It prints a line for each thing that stands in the way. The last line is the ans
 FACTORY_REPO is the repository, as owner/name. FACTORY_ACCOUNT is the GitHub account the factory acts as: only its
 verdicts count. Run the copy that is on main, never the one in the pull request, inside a checkout of the repository.
 It needs `gh`, Python 3.10 and git 2.41 or newer.
+
+FACTORY_CHECKS names the checks that have to be green, "test,lint". FACTORY_CI_FILE is the workflow they are in, if it is
+not ci.yml. FACTORY_JOINED_CHECK is a command that ends within three minutes in a fresh checkout, such as "make lint".
 """
 
 # It merges by the commit's name, and GitHub refuses when that is no longer the newest one. The order of the calls
 # was checked with a TLA+ model first, so change it with care.
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
 
 NAME = os.environ.get("FACTORY_REPO", "").strip()
 REPO = f"repos/{NAME}"
@@ -56,15 +69,38 @@ SENSITIVE = re.compile(
 # CHANGE THESE FOR YOUR REPOSITORY.
 # The check runs that have to be green, by name. FACTORY_CHECKS replaces them: "test,lint".
 REQUIRED = {name.strip() for name in os.environ.get("FACTORY_CHECKS", "ci").split(",") if name.strip()}
+# Checks that are not CI: the factory's own gate, whose verdicts are looked at here, and end-to-end walks, which QA reads.
+NOT_CI = re.compile(r"^(factory$|walk)")
+# Checks on machines GitHub can run out of. One that no machine took is ended as cancelled, and says nothing.
+RARE = {"mac"}
+# The workflow whose run on the pull request is its CI.
+CI_FILE = os.environ.get("FACTORY_CI_FILE", "").strip() or "ci.yml"
+# What runs on the pull request joined with main as it is now, when main moved since CI. Two changes that are right alone
+# can be wrong together. It starts in a fresh checkout with nothing installed. Empty: nothing runs.
+JOINED = shlex.split(os.environ.get("FACTORY_JOINED_CHECK", ""))
+# Where the data migrations are.
+MIGRATION = re.compile(r"(^|/)migrations/")
 # Paths that never ship as product code, so a sensitive word in them does not matter.
 NOT_CODE = re.compile(r"^docs/|_tests?\.\w+$|\.(test|spec)\.|(^|/)(tests?|__tests__|fixtures)/|\.snap$|\.md$")
-# The gates themselves. Adding one is free; changing one that exists needs the reviewer's "Architecture: sound".
-CHECKS = re.compile(r"^(\.githooks/|\.pre-commit-config\.yaml$|(\.eslintrc|eslint\.config|biome|ruff|clippy)[^/]*$)")
-# How work is built, reviewed and merged. Any change here needs "Architecture: sound" too.
-PIPELINE = (".github/", "tools/factory/", "tools/factory-check")
-RULES = ("CLAUDE.md", "AGENTS.md", "REVIEW.md")
+# What agents work by, what holds a change to it, and how work is built, reviewed and merged. A change to it, and a new
+# file of its kind, needs the reviewer's "Architecture: sound". The gate on GitHub (factory-check.sh) asks this list too.
+RULES = re.compile(
+    r"^((CLAUDE|AGENTS|REVIEW)\.md$|\.pre-commit-config\.yaml$|(\.eslintrc|eslint\.config|biome|ruff|clippy)[^/]*$"
+    r"|(\.claude|\.githooks|\.github)/|tools/factory)"
+)
 # Folders no agent may change, such as live infrastructure: ("deploy/terraform/",)
 HANDS_OFF = ()
+
+CI_RUNS = "CI is not finished"
+# Seconds. The pauses alone: with the calls it is about ten minutes, and a command may not run longer.
+PATIENCE, PAUSE, CI_PAUSE = 480, 20, 60
+# How long the joined check may take, and the whole script, with what comes after that check.
+JOINED_TIME, WHOLE, AFTER = 180, 600, 45
+# All the joined check gets of the environment, in capitals or not, and `LC_*`: never a token.
+GIVEN = {
+    "PATH", "HOME", "LANG", "LANGUAGE", "TMPDIR", "TMP", "TEMP", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
+}  # fmt: skip
 
 
 class Failed(Exception):
@@ -127,10 +163,21 @@ def must(*args):
     return ran.stdout
 
 
+def fetch(*commits):
+    if must("rev-parse", "--is-shallow-repository").strip() == "true":
+        must("fetch", "-q", "--unshallow", "origin")
+    must("fetch", "-q", "--no-tags", "origin", *commits)
+
+
+def join(ours, theirs):
+    """What git makes of the two by itself: exit code 0, or 1 for a conflict, and first of all the tree."""
+    # Without any attributes: a branch could bring some that settle its conflicts without a word.
+    return git(f"--attr-source={EMPTY_TREE}", "merge-tree", "--write-tree", "-z", "--name-only", ours, theirs)
+
+
 def made_by_git(commit, ours, theirs):
     """Whether the merge `commit` is what git makes of its two parents by itself, but for the files CI checks."""
-    # Without any attributes: a branch could bring some that settle its conflicts without a word.
-    made = git(f"--attr-source={EMPTY_TREE}", "merge-tree", "--write-tree", "-z", "--name-only", ours, theirs)
+    made = join(ours, theirs)
     if made.returncode not in (0, 1):
         return False
     tree, *said = made.stdout.split("\0")
@@ -151,15 +198,17 @@ def made_by_git(commit, ours, theirs):
     return differs.returncode == 0 and set(differs.stdout.split("\0")) - {""} <= CHECKED_BY_CI
 
 
-def covering(sha, named):
+def covering(sha, named, main):
     """The commits whose verdict counts for `sha`: itself, and those that only merges of main came after."""
+    if named <= {sha}:
+        return {sha}
+    return only_main_after(sha, main)
+
+
+def only_main_after(sha, main):
+    """`sha`, and each commit that nothing but merges of `main` came after. factory-check.sh asks this too."""
     counts = {sha}
-    if named <= counts:
-        return counts
-    main = read(f"{REPO}/commits/main")["sha"]
-    if must("rev-parse", "--is-shallow-repository").strip() == "true":
-        must("fetch", "-q", "--unshallow", "origin")
-    must("fetch", "-q", "--no-tags", "origin", main, sha)
+    fetch(main, sha)
     # Where main itself has been. What reached it inside another branch is that branch's commit.
     been = set(must("rev-list", "--first-parent", main).split())
     at = sha
@@ -190,15 +239,19 @@ def verdict(comments, word, account):
     return {
         "pass": head.match(body)[1] == "PASS",
         "sha": commit[1] if commit else None,
-        "sound": bool(re.search(r"^Architecture: sound\s*$", body, re.M)),
+        "sound": {line.rstrip() for line in re.findall(r"^Architecture:.*$", body, re.M)} == {"Architecture: sound"},
         "migration": bool(re.search(r"^Migration tested: yes\b", body, re.M)),
         "open": bool(human and not re.fullmatch(r"-?\s*None\.?", human[1].strip())),
     }
 
 
 def ci(sha):
-    # `factory` waits for the labels and the verdicts, which are looked at here.
-    runs = [r for r in every(f"{REPO}/commits/{sha}/check-runs", "check_runs") if r["name"] != "factory"]
+    runs = [r for r in every(f"{REPO}/commits/{sha}/check-runs", "check_runs") if not NOT_CI.search(r["name"])]
+    # No machine took it: that says nothing about the change.
+    runs = [r for r in runs if r["name"] not in RARE or (r["status"] != "queued" and r["conclusion"] != "cancelled")]
+    # A cancelled run that a newer one of its name replaced says nothing. One that failed does.
+    newest = {r["name"]: r["id"] for r in sorted(runs, key=lambda r: r["id"])}
+    runs = [r for r in runs if r["conclusion"] != "cancelled" or r["id"] == newest[r["name"]]]
     if any(r["status"] == "completed" and r["conclusion"] not in ("success", "neutral", "skipped") for r in runs):
         return "failed"
     green = {r["name"] for r in runs if r["conclusion"] == "success"}
@@ -225,11 +278,64 @@ def pull(number):
     return found
 
 
-def clean_revert(head):
+def ci_saw(sha):
+    """Up to when the CI of `sha` saw main, or None when that cannot be told.
+
+    What it joined the commit with is the newest commit of main, along --first-parent, from a minute before CI's newest run
+    was made, however often its jobs were run again."""
+    runs = every(f"{REPO}/actions/workflows/{CI_FILE}/runs?event=pull_request&head_sha={sha}", "workflow_runs")
+    newest = max(runs, key=lambda run: when(run["created_at"]), default=None)
+    # One that has not passed yet is not the one whose green checks were read.
+    if not newest or newest["conclusion"] != "success":
+        return None
+    return when(newest["created_at"]) - timedelta(seconds=60)
+
+
+def when(said):
+    return datetime.fromisoformat(said.replace("Z", "+00:00"))  # Python 3.10 knows no Z.
+
+
+def changed(since, to, *how):
+    # Without renames: a file that got another name is one that went and one that came.
+    return set(must("diff-tree", "-r", "-z", "--no-renames", "--name-only", *how, since, to).split("\0")) - {""}
+
+
+def left_main(seen):
+    return must("merge-base", seen.main, seen.sha).strip()
+
+
+def main_at_ci(seen):
+    """The commit of main that the CI of the commit saw, or None when that cannot be told."""
+    if not seen.until:
+        return None
+    until = f"--min-age={int(seen.until.timestamp())}"
+    return must("rev-list", "--first-parent", "-n", "1", until, seen.main).strip() or None
+
+
+def migrations_apart(seen):
+    """Why the migrations that both sides added have to run together in CI first, or None. A start with an empty database
+    is the only test of the two."""
+    added = lambda since, to: set(filter(MIGRATION.search, changed(since, to, "--diff-filter=A")))
+    left = left_main(seen)
+    if not (ours := added(left, seen.sha)):
+        return None
+    # What the branch merged in is no news, though its CI may have begun within the minute that `ci_saw` takes off.
+    mains = added(left, seen.main)
+    if mains and (saw := main_at_ci(seen)):
+        mains &= added(saw, seen.main)
+    if not mains:
+        return None
+    return (
+        f"main has a migration that the CI of this one did not see ({', '.join(sorted(mains))}), and this one adds"
+        f" {', '.join(sorted(ours))}: merge main in and push, so that CI runs on the two together. Where both replace the"
+        " same constraint, the new one keeps what main's allows"
+    )
+
+
+def clean_revert(head, main):
     """The newest merge on main, undone and nothing else: the branch holds exactly what main held before it."""
     if not head["ref"].startswith("claude/revert-"):
         return False
-    main = read(f"{REPO}/commits/main")
     if len(main["parents"]) != 2:
         return False
     ours, before = (read(f"{REPO}/commits/{c}")["commit"]["tree"]["sha"] for c in (head["sha"], main["parents"][0]["sha"]))
@@ -241,21 +347,39 @@ def paths(file):
 
 
 def asks_for_sound(file):
-    """What it changes that the reviewer has to call sound, or None."""
-    for path in paths(file):
-        if path in RULES or (CHECKS.search(path) and file["status"] != "added"):
-            return "a rule or an existing check"
-    for path in paths(file):
-        if path.startswith(PIPELINE):
-            return "the pipeline or how changes are reviewed and merged"
-        if SENSITIVE.search(path) and not NOT_CODE.search(path):
-            return "sign-in, permissions, secrets or billing"
+    """What it changes that the reviewer has to call sound, or None. A new file asks for it as a changed one does."""
+    if any(RULES.search(path) for path in paths(file)):
+        return "the rules, the checks or the pipeline"
+    if any(SENSITIVE.search(path) and not NOT_CODE.search(path) for path in paths(file)):
+        return "sign-in, permissions, secrets or billing"
     return None
+
+
+def asked_of(files, count):
+    """What the changed files of a pull request, `count` by its own word, ask of the verdicts. factory-check.sh asks
+    this too.
+
+    `sound`: what the reviewer has to call sound, and its files. `migration`: whether there is a data migration, or none
+    can be ruled out, because GitHub lists 3000 files and no more."""
+    cut, sound = len(files) != count, {}
+    for file in files:
+        if kind := asks_for_sound(file):
+            sound.setdefault(kind, []).append(file["filename"])
+    if cut:
+        sound["files that could not all be read"] = [f"{len(files)} of {count} were"]
+    return {"sound": sound, "migration": cut or any(map(is_migration, files))}
+
+
+def is_migration(file):
+    return any(MIGRATION.search(path) for path in paths(file))
 
 
 @dataclass
 class Look:
     sha: str
+    main: str | None = None
+    moved: bool = False
+    until: datetime | None = None
     merged: bool = False
     lost: bool = False
     stopped: bool = False
@@ -279,6 +403,8 @@ def look(number, account):
     if p["state"] != "open" or p["draft"] or p["base"]["ref"] != "main":
         seen.not_ours("not an open, ready pull request to main")
         return seen
+    main = read(f"{REPO}/commits/main")
+    seen.main = main["sha"]
     ours = (p["head"]["repo"] or {}).get("full_name") == NAME
     if not ours and p["author_association"] not in ("OWNER", "MEMBER", "COLLABORATOR"):
         seen.no("is a stranger's code from a fork, which no agent runs or merges", "needs-human")
@@ -295,17 +421,17 @@ def look(number, account):
     if state == "failed":
         seen.no("CI failed", "repair")
     elif state != "passed":
-        seen.no("CI is not finished")
+        seen.no(CI_RUNS)
     if every(f"{REPO}/issues?state=open&labels=stop-all"):
         seen.stopped = True
         seen.no("an open issue has the stop-all label")
 
     comments = every(f"{REPO}/issues/{number}/comments")
     said = {word: verdict(comments, word, account) for word in VERDICTS}
-    revert = clean_revert(p["head"])
+    revert = clean_revert(p["head"], main)
     named = {v["sha"] if v else None for v in said.values()}
     exact = named == {sha}
-    counts = {sha} if revert else covering(sha, named - {None})
+    counts = {sha} if revert else covering(sha, named - {None}, seen.main)
     if (exact or revert) and gate_red(sha):
         seen.no("the factory check is not green yet")
     for word, turn in VERDICTS.items():
@@ -322,7 +448,7 @@ def look(number, account):
     files = every(f"{REPO}/pulls/{number}/files")
     if len(files) != p["changed_files"]:
         seen.no(f"has {p['changed_files']} changed files and only {len(files)} could be read: split it", "needs-fix")
-    moves = [f for f in files if any("/migrations/" in path for path in paths(f))]
+    moves = [f for f in files if is_migration(f)]
     if any(f["status"] != "added" for f in moves):
         seen.no(
             "edits or takes away a migration that already ran: keep the file, and undo what it did with a new one or in"
@@ -339,18 +465,116 @@ def look(number, account):
     review = said["VERDICT"]
     # A review that does not count, or says BLOCK, stands in the way already.
     if not revert and review and review["sha"] in counts and review["pass"] and not review["open"] and not review["sound"]:
-        kinds = {}
-        for f in files:
-            if kind := asks_for_sound(f):
-                kinds.setdefault(kind, []).append(f["filename"])
-        for kind, which in kinds.items():
+        for kind, which in asked_of(files, p["changed_files"])["sound"].items():
             more = f" and {len(which) - 6} more" if len(which) > 6 else ""
             seen.no(
-                f"changes {kind}, and the review of this commit has no line `Architecture: sound`: "
+                f"changes {kind}, and the review of this commit has another `Architecture:` line, or"
+                " no line `Architecture: sound`: "
                 + ", ".join(which[:6]) + more,
                 "needs-review",
             )
+    if not seen.reasons and (JOINED or moves):
+        seen.until = ci_saw(sha)
+        # No other commit of main is newer than its newest one, so that one's own date is all there is to ask.
+        seen.moved = not seen.until or when(main["commit"]["committer"]["date"]) > seen.until
     return seen
+
+
+def kept(number):
+    """Where the two are checked out joined: outside the checkout, and always the same place, for tools that keep a cache."""
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(cache, "factory", "merge", *NAME.split("/"), str(number))
+
+
+def clear(tree):
+    """Takes the tree away, also what a script that was killed left of one."""
+    git("worktree", "remove", "-f", "-f", str(tree))
+    shutil.rmtree(tree, ignore_errors=True)
+
+
+def stop(run):
+    """Ends it and all it started: what descends from it, and what is left in its session once a parent has ended."""
+    for _ in range(5):  # One may start another between the list and its end.
+        ours, before = {run.pid}, 0
+        with suppress(OSError), subprocess.Popen(["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE, text=True) as ps:
+            rows = [[int(n) for n in line.split()] for line in ps.stdout]
+            for pid, _ in rows:
+                with suppress(OSError):
+                    ours |= {pid} if os.getsid(pid) == run.pid else set()
+            while len(ours) > before:
+                before = len(ours)
+                ours |= {pid for pid, parent in rows if parent in ours}
+        if run.returncode is not None:
+            ours.discard(run.pid)
+        for pid in ours:
+            with suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        with suppress(OSError):  # Where there is no `ps`.
+            os.killpg(run.pid, signal.SIGKILL)
+        run.wait()
+        if not ours:
+            return
+
+
+def check(command, seconds, tree, env):
+    """Why the tree does not pass the command, or None. It is a failure when that does not end in these seconds."""
+    with tempfile.TemporaryFile() as said:
+        run = subprocess.Popen(
+            command, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=said, start_new_session=True
+        )
+        try:
+            code = run.wait(seconds)
+        except subprocess.TimeoutExpired as late:
+            raise Failed(f"`{' '.join(command)}` did not end in {seconds} seconds on this joined with main") from late
+        finally:
+            stop(run)
+        if not code:
+            return None
+        said.seek(max(0, said.seek(0, os.SEEK_END) - 8000))
+        last = said.read().decode(errors="replace").splitlines()[-30:]
+    return "\n".join(
+        [
+            f"`{' '.join(command)}` failed on this joined with main as it is now. Its last lines:",
+            *(f"  | {line}" for line in last),
+            "  merge main in, mend this, push, and run this again. If main alone fails the same way, it is not this pull"
+            " request's: leave it, and run this again once main is mended",
+        ]
+    )
+
+
+def on_main_now(number, seen, started):
+    """What stands in the way of the commit joined with main as the look saw both, and whose turn it is. (None, None) once
+    the two passed."""
+    fetch(seen.main, seen.sha)
+    made = join(seen.main, seen.sha)
+    if made.returncode == 1:
+        return "conflicts with main", "repair"
+    if made.returncode:
+        raise Failed(f"git merge-tree failed: {' '.join(made.stderr.split())[:300]}")
+    if why := migrations_apart(seen):
+        return why, "repair"
+    if not JOINED:
+        return None, None
+    env = {name: value for name, value in os.environ.items() if name.upper() in GIVEN or name.startswith("LC_")}
+    if not shutil.which(JOINED[0], path=env.get("PATH", "")):
+        raise Failed(f"main has moved since CI, and {JOINED[0]} is not there to check the two together: install it")
+    who = ("-c", "user.name=merge.py", "-c", "user.email=merge.py@localhost")
+    parents = ("-p", seen.main, "-p", seen.sha)
+    both = must(*who, "commit-tree", *parents, "-m", "Joined for a check", made.stdout.split("\0")[0]).strip()
+    tree = kept(number)
+    try:
+        clear(tree)
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        # Forced: git may still know a tree that is gone.
+        must("worktree", "add", "-q", "-f", "-f", "--detach", str(tree), both)
+        if WHOLE - AFTER - (time.monotonic() - started) < JOINED_TIME:
+            return f"main has moved since CI, and `{' '.join(JOINED)}` no longer fits in the ten minutes of this run", None
+        why = check(JOINED, JOINED_TIME, tree, env)
+        return why, "repair" if why else None
+    except OSError as error:
+        raise Failed(f"`{' '.join(JOINED)}` could not run: {error}") from error
+    finally:
+        clear(tree)
 
 
 def hand_on(number, sha, label, reasons):
@@ -371,11 +595,33 @@ def hand_on(number, sha, label, reasons):
     return True
 
 
-def act(number, account):
+def after_ci(sha, left):
+    """The seconds left once the CI of `sha` has ended, or None when they ran out first.
+
+    How it ended is no answer: a push cancels it, and a label or stop-all may have come. Only a new look can tell."""
+    while left >= CI_PAUSE:
+        time.sleep(CI_PAUSE)
+        left -= CI_PAUSE
+        if ci(sha) != "waiting":
+            return left
+    return None
+
+
+def act(number, account, started):
     """The last look, and the answer."""
-    asked = None
-    for _ in range(24):
+    asked, seen, left = None, None, PATIENCE
+    held, checks = None, 0  # The commit and the main whose join passed the checks, and how often they ran.
+    while True:
         try:
+            if seen:  # What a check and GitHub took is not waited for once more.
+                left = min(left, WHOLE - AFTER - (time.monotonic() - started))
+            if seen and seen.reasons == [CI_RUNS]:
+                left = after_ci(seen.sha, left)
+            elif seen:
+                time.sleep(PAUSE)
+                left = left - PAUSE if left > PAUSE else None
+            if left is None:
+                return seen, "wait"
             seen = look(number, account)
         except Failed as why:
             if asked:
@@ -385,6 +631,19 @@ def act(number, account):
             return seen, "merged"
         if seen.lost:
             return seen, "gone"
+        if seen.moved and held != (seen.sha, seen.main):
+            if checks == 2:
+                seen.no("main moved again while the checks ran on the two joined")
+                return seen, "wait"
+            checks += 1
+            why, turn = on_main_now(number, seen, started)
+            if not why:
+                # A push, a label, a stop-all or another merge may have come: only a new look can tell.
+                held, seen = (seen.sha, seen.main), None
+                continue
+            seen.no(why, turn)
+            if not turn:
+                return seen, "wait"
         if not seen.reasons:
             asked = seen.sha
             try:
@@ -399,15 +658,13 @@ def act(number, account):
             return seen, "repair"
         if seen.next:
             return seen, "handed" if hand_on(number, seen.sha, seen.next, seen.reasons) else "gone"
-        time.sleep(20)
-    return seen, "wait"
 
 
 NEXT = {
-    "yes": "commit {sha} may merge. Nothing was changed. Run this with --act to merge it",
+    "yes": "commit {sha} may merge. Nothing was changed. Run this with --act to merge it{first}",
     "no": "commit {sha} may not merge. Nothing was changed. With --act this would {would}",
     "merged": "commit {sha} is on main. Stop: the deploy watcher has it from here",
-    "repair": "it is still yours. Merge main in or mend what CI found, push, and run this again. If you cannot, run it"
+    "repair": "it is still yours. Merge main in or mend what was found, push, and run this again. If you cannot, run it"
     ' with --to-fixer "why"',
     "handed": "the label is {label} now, and a comment there says why. Stop",
     "wait": "it is still yours, and nothing was merged. Run this again",
@@ -416,9 +673,9 @@ NEXT = {
 }
 
 
-def answer(asked, account):
+def answer(asked, account, started):
     if asked.act:
-        seen, word = act(asked.number, account)
+        seen, word = act(asked.number, account, started)
         return seen, word, seen.next
     seen = look(asked.number, account)
     if asked.to_fixer is None:
@@ -441,7 +698,7 @@ def main(args):
     how = parser.add_mutually_exclusive_group()
     how.add_argument("--act", action="store_true", help="merge it, or hand it on")
     how.add_argument("--to-fixer", metavar="WHY", help="give it to the fixer, for this reason")
-    asked = parser.parse_args(args)
+    asked, started = parser.parse_args(args), time.monotonic()
     if not re.fullmatch(r"[1-9][0-9]*", asked.number):
         parser.error("which pull request? Its number, for example 340")
     if asked.to_fixer is not None and not asked.to_fixer.strip():
@@ -453,7 +710,7 @@ def main(args):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", NAME):
             raise Failed("FACTORY_REPO is not set: set it to owner/name")
         try:
-            seen, word, label = answer(asked, account)
+            seen, word, label = answer(asked, account, started)
         except (LookupError, TypeError, ValueError) as odd:
             raise Failed(f"an answer had another form than expected: {odd!r}") from odd
     except Failed as why:
@@ -461,7 +718,8 @@ def main(args):
         return 1
     for reason in seen.reasons:
         print(f"- {reason}")
-    print(f"{word} {asked.number}: {NEXT[word].format(sha=seen.sha, label=label, would=would(seen))}")
+    first = f". main has moved since its CI, so --act first runs `{' '.join(JOINED)}` on the two joined" if seen.moved and JOINED else ""
+    print(f"{word} {asked.number}: {NEXT[word].format(sha=seen.sha, label=label, would=would(seen), first=first)}")
     return 0
 
 

@@ -27,6 +27,10 @@ def said(word, sha, *lines, login="factory", app="claude"):
     return {"user": {"login": login}, "performed_via_github_app": app and {"slug": app}, "body": body}
 
 
+def made(at):
+    return {"commit": {"committer": {"date": at}}}
+
+
 def passed(sha, *review):
     return [said("TEST VERDICT: PASS", sha), said("VERDICT: PASS", sha, *review)]
 
@@ -43,12 +47,13 @@ class GitHub:
         self.comments, self.files, self.stops = passed(A), [], []
         self.runs = [self.check("test"), self.check("lint"), self.check("factory")]
         self.status = {"state": "pending", "total_count": 0}
-        self.commits = {"main": {"sha": MAIN, "parents": [{"sha": BEFORE}, {"sha": B}]}}
+        self.commits = {"main": {"sha": MAIN, "parents": [{"sha": BEFORE}, {"sha": B}], **made("2026-01-01T10:00:00Z")}}
+        self.ci = [{"id": 1, "conclusion": "success", "created_at": "2026-01-01T11:00:00Z"}]
         self.asked, self.before, self.fails, self.git = [], {}, None, None
         self.changes("README.md")
 
-    def check(self, name, conclusion="success", status="completed"):
-        return {"id": 1, "name": name, "conclusion": conclusion, "status": status}
+    def check(self, name, conclusion="success", status="completed", id=1):
+        return {"id": id, "name": name, "conclusion": conclusion, "status": status}
 
     def changes(self, *files, status="modified"):
         self.files = [f if isinstance(f, dict) else {"filename": f, "status": status} for f in files]
@@ -89,6 +94,8 @@ class GitHub:
         if method == "GET" and path.endswith("/check-runs"):
             runs = [r for r in self.runs if "check_name=" not in query or r["name"] == "factory"]
             return 200, {"total_count": len(runs), "check_runs": cut(runs)}
+        if (method, path) == ("GET", f"{merge.REPO}/actions/workflows/ci.yml/runs"):
+            return 200, {"total_count": len(self.ci), "workflow_runs": cut(self.ci)}
         if method == "GET" and path.endswith("/status"):
             return 200, self.status
         if method == "GET" and path.startswith(f"{merge.REPO}/commits/"):
@@ -187,9 +194,22 @@ class Merging(Asked):
         self.assertRegex(self.ask("--act"), f"^error 7: GitHub was asked to merge {A} and may have")
 
     def test_what_is_not_finished_is_waited_for_and_then_it_says_so(self):
-        self.hub.runs[0] = self.hub.check("gates", None, "in_progress")
+        self.hub.runs[0] = self.hub.check("test", None, "in_progress")
         self.assertRegex(self.ask("--act"), "^wait 7: .*Run this again")
-        self.assertEqual((self.hub.changed(), len(self.slept)), ([], 24))
+        self.assertEqual((self.hub.changed(), self.slept), ([], [60] * 8))
+        self.hub, self.slept[:] = GitHub(), []
+        self.hub.pull["mergeable"] = None
+        self.assertRegex(self.ask("--act"), "^wait 7: .*Run this again")
+        self.assertEqual((self.hub.changed(), self.slept.count(20)), ([], 24))
+
+    def test_ci_that_ends_during_the_wait(self):
+        for how, answer in (("success", "^merged 7: "), ("failure", "^repair 7: ")):
+            self.hub, self.slept[:] = GitHub(), []
+            self.hub.runs[0] = self.hub.check("test", None, "in_progress")
+            ends = lambda how=how: self.hub.runs.__setitem__(0, self.hub.check("test", how))
+            with mock.patch.object(merge.time, "sleep", lambda s, ends=ends: (self.slept.append(s), ends())):
+                self.assertRegex(self.ask("--act"), answer)
+            self.assertEqual(self.slept, [60])
 
 
 class Refusing(Asked):
@@ -258,6 +278,32 @@ class Refusing(Asked):
         self.hub.runs[2] = self.hub.check("factory", "failure")
         self.refused("factory check is not green")
 
+    def test_a_check_no_machine_took_holds_up_nothing_and_one_that_ran_counts(self):
+        for conclusion, status, answer in (
+            (None, "queued", "yes"), ("cancelled", "completed", "yes"), ("success", "completed", "yes"),
+            (None, "in_progress", "no"), ("failure", "completed", "no"),
+        ):  # fmt: skip
+            with self.subTest(conclusion=conclusion, status=status):
+                self.hub.runs[3:] = [self.hub.check("mac", conclusion, status)]
+                self.assertRegex(self.ask(), f"^{answer} 7: ")
+
+    def test_the_walk_is_not_ci(self):
+        for conclusion, status in (("failure", "completed"), (None, "queued")):
+            self.hub.runs[3:] = [self.hub.check("walk (2)", conclusion, status)]
+            self.assertRegex(self.ask(), "^yes 7: ")
+
+    def test_a_cancelled_run_counts_until_a_newer_one_of_its_name_is_there(self):
+        e2e = lambda id, how, status="completed": self.hub.check("e2e", how, status, id)
+        cancelled = e2e(2, "cancelled")
+        for runs, reason in (
+            ([cancelled, e2e(3, "success")], None), ([e2e(3, "success"), cancelled], None),
+            ([cancelled, e2e(3, None, "in_progress")], "CI is not finished"), ([cancelled, e2e(3, "failure")], "CI failed"),
+            ([e2e(1, "success"), cancelled], "CI failed"), ([e2e(2, "failure"), e2e(3, "success")], "CI failed"),
+        ):  # fmt: skip
+            with self.subTest(runs=runs):
+                self.hub.runs[3:] = runs
+                self.refused(reason) if reason else self.assertRegex(self.ask(), "^yes 7: ")
+
     def test_a_red_check_past_the_first_hundred(self):
         self.hub.runs += [self.hub.check(f"e2e {n}") for n in range(120)] + [self.hub.check("last", "failure")]
         self.refused("CI failed")
@@ -298,7 +344,7 @@ class Verdicts(Asked):
         changed = ["CLAUDE.md", "REVIEW.md", ".github/workflows/ci.yml", ".githooks/pre-commit", ".pre-commit-config.yaml",
                    "eslint.config.mjs", "tools/factory-check.sh", "tools/factory/claim.py", "bins/cli/src/auth.rs",
                    "src/billing/invoice.py"]  # fmt: skip
-        added = ["tools/factory/new.py", ".github/workflows/new.yml", ".github/new.sh"]
+        added = ["tools/factory/new.py", ".github/workflows/new.yml", ".githooks/new"]
         moved = {"filename": "old/claim.py", "previous_filename": "tools/factory/claim.py", "status": "renamed"}
         every = [(f, "modified") for f in changed] + [(f, "added") for f in added] + [(moved, "")]
         for file, status in every:
@@ -308,8 +354,11 @@ class Verdicts(Asked):
                 self.refused("no line `Architecture: sound`", "needs-review")
                 self.hub.comments = passed(A, "Architecture: sound")
                 self.assertRegex(self.ask(), "^yes")
+        self.hub.comments = passed(A, "Architecture: sound", "Architecture: unsound")
+        self.hub.changes("CLAUDE.md")
+        self.refused("another `Architecture:` line", "needs-review")
         self.hub.comments = passed(A)
-        self.hub.changes(".githooks/new", "docs/auth.md", "src/session_test.py", status="added")
+        self.hub.changes("docs/auth.md", "src/session_test.py", status="added")
         self.assertRegex(self.ask(), "^yes")
 
     def test_a_migration_needs_qas_word_and_is_never_edited(self):
@@ -318,6 +367,10 @@ class Verdicts(Asked):
         self.refused("a data migration that QA has not tested", "needs-qa")
         self.hub.comments[0] = said("TEST VERDICT: PASS", A, "Migration tested: yes, on a stack with data")
         self.assertRegex(self.ask(), "^yes")
+        self.hub.changes("docs/old_migrations/x.sql")
+        self.hub.comments = passed(A)
+        self.assertRegex(self.ask(), "^yes")
+        self.hub.comments[0] = said("TEST VERDICT: PASS", A, "Migration tested: yes")
         self.hub.changes({"filename": "x.sql", "previous_filename": file, "status": "renamed"})
         self.refused("edits or takes away a migration", "needs-fix")
         for status in ("modified", "removed"):

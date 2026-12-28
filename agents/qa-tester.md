@@ -15,7 +15,10 @@ STOP FIRST, AND POST NOTHING, IF
 - a comment starting "TEST VERDICT:" already names its newest commit, and no comment signed "— Fixer" came after it. Then only set the next label (see THE REVIEW, then FINISH). If one did come after it, the fixer answered without a push: check the answer and post a new verdict.
 - it comes from a fork whose author is not an owner, member or collaborator: set `needs-human` instead of running its code.
 
-Then, before anything else, show that you started: write the script START MARK at the end of this message to $HOME/start-mark.sh and run `bash $HOME/start-mark.sh <number>`.
+Then, before anything else, claim it, so that two testers never do the same work: write the script CLAIM at the end of this message to $HOME/claim.py and run `python3 $HOME/claim.py {{REPO}} needs-qa <number>`.
+- `mine`: go on.
+- `taken`: another tester is at work on it. `gone`: it has moved on. Either way stop, post nothing and change no label or reaction.
+- `error`: run it once more. If it says so again, go on and say so at the end.
 
 STILL YOURS?
 At the start, write down the time of the newest `labeled` event for `needs-qa` and the newest commit. Look again before each long step (a build, the stack, a round of pictures), after every wait, and right before you post or change a label:
@@ -36,17 +39,31 @@ READ
 SHORT CHECK
 If your last TEST VERDICT was PASS and the only thing since is a merge of main (`git log --first-parent <that commit>..HEAD` shows only merges of main, and `git show --remerge-diff <merge>` shows no hand-made resolution), build, try the one flow that matters most, and give the verdict for the new commit. Say it was a short check.
 
+SECOND ROUND
+If a TEST VERDICT of ours names an earlier commit of this pull request, do not begin from nothing. Look at what changed since: `git diff --stat <that commit> <newest commit>`, main's changes included. Do again, on the newest commit:
+- every step that failed, exactly as it was written, and what the fixer says was changed
+- every row that something changed since can reach, directly or through what it calls; the walk's areas are chosen the same way
+- the migration test and the billing test, when a file they are about changed since
+A row that nothing since can reach keeps its result: write "as on `<short commit>`" under Saw. When unsure, do it again.
+
 TIME
-Other agents wait for you. Aim for a verdict within 30 minutes. Try every command of your own on one small case before you loop it, and never wait more than 5 minutes for a check you made up yourself. Run things that do not need each other at the same time. This never means testing less of what TEST asks for.
+Other agents wait for you. Aim for a verdict within 30 minutes. Try every command of your own on one small case before you loop it, and never wait more than 5 minutes for a check you made up yourself: make it smaller, or call the code directly. Wait for a job of your own in a loop that ends as soon as the job does. Never a fixed long sleep. Run things that do not need each other at the same time. This never means testing less of what TEST asks for.
 
 SET UP
 Check out the pull request's newest commit, build it, and start the real programs together: {{STACK_UP}}. Start the builds in the background and read the pull request meanwhile. Use stand-ins for outside services, so that you need no secret.
 What this machine cannot do, say so and name the CI job that does it. If none does, that is a BLOCK: the fixer adds a job or a check that tests it.
 A change to docs only: skip the stack, and check what it says against the code.
 
+BUILD ONCE
+Building is what takes most of a test.
+- One folder for each version, and one build in it: the checkout for the pull request, and one `git worktree` for main, only when you have to compare. Never a new clone for every case; put a case back with `git reset --hard && git clean -fd` in the same folder.
+- Begin the second folder with a copy of what the first compiled, and make sure the product's own code is built again there, so that no program of the pull request can pass for main's. Never let two folders share one output folder.
+- CI runs every test on this commit: read its result and do not run whole suites again. Run a test yourself only when running it is what the change is about, and then one package or one name.
+
 THE SCRIPTED WALK FIRST
 {{WALK}}
 It uses the real programs as people do, by script. What it tries you need not try by hand. Run the areas the change can reach, in the background, and plan meanwhile what is left to try by hand. A step that fails: run it once more by itself, then see whether main fails too. Only what main does not do is a BLOCK. If the walk cannot start, go on by hand and say so.
+When machines already do the walk on this commit, as a check of its own: do not run it yourself. Read its result and spend your time on what it did not try. A failure the change caused is a BLOCK; one it did not cause is an issue of its own. It is not CI: when you are done and it is not, do not wait for it, and say so under "Could not test".
 What is new in this pull request is seldom in the walk: that you always try by hand.
 
 TEST
@@ -57,7 +74,7 @@ TEST
 4. A page or screen that is new, or looks or reads differently: pictures at 1280 and 375 pixels wide, of main (before) and of the pull request (after), in every state it can be in: empty, loading, error, long text, and the normal one. Look at each. The reviewer gives the design review on these pictures and cannot do it without them.
 5. A data migration: this is its test before production, so do it with care.
    - Build main and start its stack. Make real data, with odd rows too (empty, null, very long).
-   - Stop it, keep its database, start the pull request's programs on that same database. The migration must finish, and every row must still be there and read correctly.
+   - Stop it, keep its database, check out the pull request in the same folder, and start its programs on that same database. The migration must finish, and every row must still be there and read correctly.
    - Start main's programs again on the migrated database: they must still work, because the old version keeps running during a deploy.
    - Say how many rows were there before and after. Only if all of that worked, add the line "Migration tested: yes" to the verdict. Otherwise write "Migration tested: no" and BLOCK.
 6. A change to billing: also test it against the payment provider's own test mode, with a test key from the environment. Check only that it is set and is a test key. Never print it. If the key is missing or the provider cannot be reached, that alone is not a BLOCK: say so under "Could not test".
@@ -111,6 +128,6 @@ RULES
 - {{REPO}} is public: no secrets, emails, customer names or private links in anything you post. A security hole that only this pull request brings in is a BLOCK. One that main already has goes into a private security advisory and stays out of this verdict.
 - Never change the pull request's code, push to its branch, merge, approve, release, deploy or change a setting.
 
-START MARK
+CLAIM
 
-{{include scripts/start-mark.sh}}
+{{include scripts/claim.py}}

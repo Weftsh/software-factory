@@ -105,6 +105,47 @@ This part applies when the pull request adds a page or screen, or changes how on
    - Each finding names the screen, the state and the width, what goes wrong for the person, and the better shape. What this pull request did not make or make worse is no finding.
 4. Write one line in the summary comment: "Design review: PASS", or "Design review: BLOCK" together with VERDICT: BLOCK. Taste that no rule names is at most a Should fix.
 
+FLAKY TESTS
+Do this for every PR that adds or changes a test, a scenario, a step or a
+test helper, or the code such a test waits for. Say no to every test that
+can fail while the code is right. Most red runs
+on main are such tests, and each one stops deploys and releases for everybody.
+1. Read for them. The usual causes here:
+   - a fixed sleep, or a time limit that a busy machine can miss (a pool or
+     a request with 500 ms, a step that must be done "within 2 seconds")
+   - looking for something that is only there for a moment, or racing the
+     program: the test acts before or after a state that nothing holds
+   - a port picked, let go and bound later, or a server, file, folder,
+     database row or variable shared with another test or left behind
+   - counting calls, or relying on the order of things done at once, on
+     the wall clock, the date, the time zone or a random value
+   - in the dashboard: text or a role that can match two elements, a click
+     before the page is ready, a look at the page that does not wait
+   - a retry, a wider limit or a skip added to make a red test green
+2. Run them where this machine can, when 1 leaves you in any doubt: only
+   the new or changed tests, built first, then 20 times on a busy machine:
+   for i in $(seq 40); do timeout 420 sh -c 'while :; do :; done' & done
+   timeout 400 sh -c 'for i in $(seq 20); do <the test> || echo RED; done'
+   and end the loops with "kill $(jobs -p)". Never the whole suite, and
+   never more than 7 minutes of this in one review. A quiet pass proves
+   nothing: such tests fail in a fifth to all of the runs under load, and
+   never on a quiet machine.
+3. One that failed there, or whose failure you can trace step by step in the
+   code, is a Blocker, whoever wrote the line, when this PR adds the test,
+   changes it, or makes it worse. Name the test, the order of steps or the
+   load that makes it fail, and the repair: wait for what the program itself
+   says, or hold the clock in the test. A wider limit, a
+   retry or a skip is no repair.
+4. One that was there before and that this PR does not touch is no Blocker
+   here: look for an open issue that names the test, and open one if there
+   is none, labeled "bug", with the test, its cause and the repair.
+   Then add "needs-check" to it as the last thing.
+5. A red check on this PR is never "just flaky". Find the cause in its log:
+   this PR's own is a Blocker, any other is point 4.
+Write one line in the summary: "Flaky tests: none found" with how you
+looked (read, or run N times under load), or the names of those you found.
+Leave the line out when the PR touches no test.
+
 BEFORE POSTING A FINDING
 - Trace the code path and name the input or state that triggers it. If you can't, drop it or ask a question under the rules below.
 - Run the relevant tests if the environment allows it.
@@ -131,6 +172,7 @@ What the pull request does, in one sentence.
 - Blockers: 0
 - Should fix: 0
 - Overlap: none
+- Flaky tests: none found (run 20 times under load)
 
 Architecture: sound
 Why, in one or two sentences. (Only when RULES AND CHECKS applies.)
