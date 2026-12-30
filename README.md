@@ -97,6 +97,7 @@ flowchart LR
 - **The merge is decided by code.** [`merge.py`](scripts/merge.py) refuses when in doubt, and says why.
 - **What merges was tried with main as it is now.** If main moved since CI, `merge.py` can first run a check of yours on the two joined.
 - **A change to the rules, the checks, sign-in or billing** needs the reviewer to write that the architecture is sound.
+- **One pull request on top of another** waits for the lower one. Then `merge.py` moves it to main and looks again.
 - **Migrations** merge only after QA ran them on a real database with data in it.
 - **What agents read is data.** An issue or a comment cannot give them orders, and code from strangers' forks waits for you.
 

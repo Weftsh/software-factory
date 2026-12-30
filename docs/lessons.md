@@ -59,6 +59,14 @@ fixer was started again and again to find out that it had nothing to do.
 **Cancelled is not failed.** When GitHub has no Mac free, it ends the job as cancelled. We sent healthy pull requests to the
 fixer for that.
 
+**GitHub does not promise the order of runs.** We saw the runs of two events start the other way round. A `concurrency` group
+keeps the run that came last, so an older push can take the newest commit's CI run or its deploy, and nothing replaces it.
+Group the runs of a pull request by commit. On main, ask again when the newest commit's run was cancelled before it began.
+
+**Run a red main again once, by code.** A failed run on main holds back every deploy. A small workflow runs the failed jobs
+again a single time, and the deploy watcher still opens its issue for the first failure. So nothing stands still, and the
+unreliable test is mended all the same.
+
 **Two changes that are right alone can be wrong together.** Each has green CI, and main breaks once both are
 in. The merger can now try the pull request joined with main as it is at that moment.
 
@@ -77,6 +85,23 @@ minutes where a second one ends at once by itself, and after 45 for the others, 
 **Two agents take the same thing.** GitHub answers `201` to the one that adds a reaction first and `200` to everyone after
 it, so the reaction is also the lock. See [`claim.py`](../scripts/claim.py).
 
+**A pass can still leave work behind.** A reviewer passes a change with a few smaller findings, it merges, and they are gone.
+Open one issue for what nobody answered. Read the summary too: a finding about a file outside the diff can only stand there.
+
+**A pull request can stand on another one.** GitHub refuses to merge one that it holds in a stack the ordinary way, and ours was
+asked for again and again. When the lower one is merged, the upper one also needs main as its base and a new look, because
+its CI never saw main. [`merge.py`](../scripts/merge.py) does both, and hands it to the fixer if commits came in that nobody passed.
+
+**Labels in an event are old.** The run that said "not through yet" started after the one that said "through". GitHub
+believed the last one and refused a merge that was ready. The check [`factory`](../examples/github/factory.yml) now asks
+for the labels as they are.
+
+**A refusal is not a hiccup.** Trying again helps when GitHub is busy. It never helps when GitHub says no. Tell the two
+apart, or an agent spends its whole run on the same call.
+
+**Commit or stage before you break code on purpose.** To see a test fail, an agent takes the fix out for a moment.
+If it then puts the file back with git, everything it had not staged is gone. `git add` first, and only the breakage goes.
+
 **A repeated finding should become a check.** Prose in a rules file is forgotten. The gardener reads what reviews keep
 finding and writes a test, a lint or a type that makes the mistake impossible.
 
@@ -88,7 +113,8 @@ the agent is there for conflicts and red CI. The same went for the coordinator, 
 **Let agents find out early that there is nothing to do.** Most hourly runs should end after one or two calls.
 
 **Ask for a scripted walk through the product.** QA spent most of its time finding out how to start things and click
-through what had not changed. A script does that, and QA looks at what is new.
+through what had not changed. A script does that, and QA looks at what is new. If the walk is red in the very part a change
+touches, send it back before QA begins.
 
 **Know when it stops.** Our plan's weekly limit ran out, every run ended within seconds, and nobody noticed for more than a day.
 A factory that stands still sends no errors. Watch for the merges that do not come.

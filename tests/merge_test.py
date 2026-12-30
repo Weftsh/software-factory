@@ -10,6 +10,7 @@ import subprocess
 import sys
 import unittest
 from unittest import mock
+from urllib.parse import unquote
 
 import os
 
@@ -18,7 +19,9 @@ os.environ.update(FACTORY_REPO="acme/app", FACTORY_CHECKS="test,lint")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 import merge
 
-A, B, MAIN, BEFORE = "a" * 40, "b" * 40, "e" * 40, "f" * 40
+A, B, C, MAIN, BEFORE = "a" * 40, "b" * 40, "c" * 40, "e" * 40, "f" * 40
+# What GitHub answers when a pull request in a stack is merged by its commit.
+STACKED = "Merging stacked PRs via this endpoint is not supported. Use the asynchronous merge endpoint instead."
 ITEM, PULL = f"{merge.REPO}/issues/7", f"{merge.REPO}/pulls/7"
 
 
@@ -33,6 +36,9 @@ def made(at):
 
 def passed(sha, *review):
     return [said("TEST VERDICT: PASS", sha), said("VERDICT: PASS", sha, *review)]
+
+
+MERGED = "2026-12-24T10:00:00Z"
 
 
 class GitHub:
@@ -50,6 +56,12 @@ class GitHub:
         self.commits = {"main": {"sha": MAIN, "parents": [{"sha": BEFORE}, {"sha": B}], **made("2026-01-01T10:00:00Z")}}
         self.ci = [{"id": 1, "conclusion": "success", "created_at": "2026-01-01T11:00:00Z"}]
         self.asked, self.before, self.fails, self.git = [], {}, None, None
+        self.runs_of = {}  # The checks of a commit that has others than `runs`.
+        self.others = []  # Other pull requests. #7 stands on the one whose branch is its base.
+        self.events = []
+        self.others_events = []  # Of their labels, by whom and when, as GitHub lists them.
+        self.left = "behind"  # How main stands to the newest commit that #7 has of that branch.
+        self.at = {}  # What somebody else does once that many seconds were waited.
         self.changes("README.md")
 
     def check(self, name, conclusion="success", status="completed", id=1):
@@ -76,8 +88,9 @@ class GitHub:
         if self.fails and re.search(self.fails, self.asked[-1]):
             return subprocess.CompletedProcess(argv, 1, "", "error connecting to api.github.com")
         code, body = self.answer(method, path, fields)
-        printed = f"HTTP/2.0 {code} Said\r\nContent-Type: application/json\r\n\r\n{json.dumps(body)}"
-        return subprocess.CompletedProcess(argv, 0 if code < 300 else 1, printed, "" if code < 300 else f"HTTP {code}")
+        said = "" if code == 204 else json.dumps(body)
+        printed = f"HTTP/2.0 {code} Said\r\nContent-Type: application/json\r\n\r\n{said}"
+        return subprocess.CompletedProcess(argv, 0 if code < 300 else 1, printed, "" if code < 300 else f"gh: {body.get('message')} (HTTP {code})")
 
     def answer(self, method, path, fields):
         path, _, query = path.partition("?")
@@ -100,11 +113,44 @@ class GitHub:
             return 200, self.status
         if method == "GET" and path.startswith(f"{merge.REPO}/commits/"):
             return 200, self.commits[path.rpartition("/")[2]]
+        if (method, path) == ("GET", f"{ITEM}/events"):
+            return 200, cut(self.events)
+        if (method, path) == ("GET", f"{merge.REPO}/pulls"):
+            asked = dict(part.split("=") for part in query.split("&"))
+            head, base = (unquote(asked.get(end, "")).removeprefix("acme:") for end in ("head", "base"))
+            of = [o for o in self.others if o["state"] == asked["state"]]
+            return 200, cut([o for o in of if head in ("", o["head"]["ref"]) and base in ("", o["base"]["ref"])])
+        if other := re.fullmatch(rf"{merge.REPO}/(?:pulls/(\d+)|issues/(\d+)/events)", path) if method == "GET" else None:
+            if other[2]:
+                return 200, cut([event for number, event in self.others_events if number == int(other[2])])
+            return 200, next(o for o in self.others if o["number"] == int(other[1]))
+        if method == "GET" and path.startswith(f"{merge.REPO}/compare/"):
+            two = unquote(path.rpartition("/")[2])
+            if two == f"{self.pull['base']['ref']}...{self.pull['head']['sha']}":
+                return 200, {"status": "ahead", "merge_base_commit": {"sha": C}}
+            assert two == f"main...{C}", two
+            return 200, {"status": self.left, "merge_base_commit": {"sha": C}}
+        if (method, path) == ("POST", f"{merge.REPO}/stacks/3/unstack"):
+            if not self.pull.get("stack"):
+                return 404, {"message": "Not Found"}
+            self.pull["stack"] = None
+            return 204, None
+        if (method, path) == ("PATCH", PULL):
+            self.pull["base"] = {"ref": fields[0].removeprefix("base=")}
+            return 200, self.pull
+        if other := re.fullmatch(rf"{merge.REPO}/issues/(\d+)/labels(/review-pass)?", path) if "/7/" not in path else None:
+            [one] = [o for o in self.others if o["number"] == int(other[1])]
+            assert method == ("DELETE" if other[2] else "POST"), method
+            one["labels"] = [] if other[2] else [{"name": fields[0].removeprefix("labels[]=")}]
+            self.labeled(one["number"], "unlabeled" if other[2] else "labeled", "review-pass")
+            return 200, one["labels"]
+        if (method, path) == ("PUT", f"{PULL}/merge") and self.pull.get("stack"):
+            return 403, {"message": STACKED}
         if (method, path) == ("PUT", f"{PULL}/merge"):
             if f"sha={self.pull['head']['sha']}" not in fields:
                 return 409, {"message": "Head branch was modified. Review and try the merge again."}
             assert "merge_method=merge" in fields, fields
-            self.pull |= {"state": "closed", "merged": True}
+            self.pull |= {"state": "closed", "merged": True, "merged_at": MERGED}
             return 200, {"merged": True}
         if (method, path) == ("POST", f"{ITEM}/comments"):
             self.comments.append(said(fields[0].removeprefix("body="), A))
@@ -119,6 +165,9 @@ class GitHub:
             return 200, self.pull["labels"]
         raise AssertionError(f"nobody expected {method} {path}")
 
+    def labeled(self, number, event, label, by="factory", at="2026-12-24T10:00:01Z"):
+        self.others_events.append((number, {"event": event, "label": {"name": label}, "actor": by and {"login": by}, "created_at": at}))
+
     def changed(self):
         return [asked for asked in self.asked if not asked.startswith("GET ")]
 
@@ -129,11 +178,16 @@ class Asked(unittest.TestCase):
         self.slept = []
         for patch in (
             mock.patch.object(merge.subprocess, "run", lambda argv, **how: self.hub.run(argv, **how)),
-            mock.patch.object(merge.time, "sleep", self.slept.append),
+            mock.patch.object(merge.time, "sleep", self.sleep),
             mock.patch.dict(merge.os.environ, {"FACTORY_ACCOUNT": "factory"}),
         ):
             patch.start()
             self.addCleanup(patch.stop)
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        for due in sorted(at for at in self.hub.at if at <= sum(self.slept)):
+            self.hub.at.pop(due)()
 
     def ask(self, *how):
         out = io.StringIO()
